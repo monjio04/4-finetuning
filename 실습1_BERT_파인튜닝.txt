@@ -1,0 +1,128 @@
+# GPU 활성화 확인 — 반드시 GPU가 표시되어야 합니다
+import torch
+
+print(f"GPU 사용 가능: {torch.cuda.is_available()}")
+if torch.cuda.is_available():
+    print(f"GPU 모델  : {torch.cuda.get_device_name(0)}")
+    print(f"GPU 메모리: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
+else:
+    print("⚠️  GPU가 활성화되지 않았습니다. 위의 설정 방법을 따라주세요.")
+
+!pip install -q transformers datasets scikit-learn
+print("✅ 설치 완료")
+
+from datasets import load_dataset
+
+dataset = load_dataset("stanfordnlp/imdb", split="train")
+
+# 먼저 전체 train을 섞고 나서 500개 선택
+dataset = dataset.shuffle(seed=42).select(range(500))
+
+# 그 다음 train/test split
+dataset = dataset.train_test_split(test_size=0.2, seed=42)
+
+from collections import Counter
+print("train label 분포:", Counter(dataset["train"]["label"]))
+print("test label 분포 :", Counter(dataset["test"]["label"]))
+
+print(f"학습 데이터 수: {len(dataset['train'])}")
+print(f"테스트 데이터 수: {len(dataset['test'])}")
+
+# 샘플 하나 확인
+sample = dataset["train"][0]
+print("[리뷰 내용 앞 300자]")
+print(sample['text'][:300])
+print(f"\n레이블: {sample['label']} → {'긍정(Positive)' if sample['label'] == 1 else '부정(Negative)'}")
+
+from transformers import AutoTokenizer, AutoModelForSequenceClassification
+
+MODEL_NAME = "distilbert-base-uncased"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_NAME)
+model = AutoModelForSequenceClassification.from_pretrained(MODEL_NAME, num_labels=2)
+# num_labels=2: 분류할 클래스 수 (부정=0, 긍정=1)
+
+print(f"✅ 모델 로딩 완료: {MODEL_NAME}")
+print(f"전체 파라미터 수: {sum(p.numel() for p in model.parameters()):,}")
+
+def tokenize(batch):
+    return tokenizer(
+        batch["text"],
+        truncation=True,  # ✏️ 빈칸 1
+        padding=True,     # ✏️ 빈칸 2
+    )
+
+dataset = dataset.map(tokenize, batched=True)
+
+print("✅ 전처리 완료")
+print(f"input_ids 예시: {dataset['train'][0]['input_ids'][:10]} ...")
+print(f"토큰 총 개수  : {len(dataset['train'][0]['input_ids'])}개")
+
+from transformers import TrainingArguments, Trainer
+from sklearn.metrics import accuracy_score
+
+def compute_metrics(eval_pred):
+    logits, labels = eval_pred
+    # ✏️ 빈칸 3: logits에서 가장 높은 점수의 인덱스를 예측값으로 사용
+    # logits shape: (batch_size, 2) → [부정 점수, 긍정 점수]
+    predictions = logits.argmax(axis=-1)
+    return {"accuracy": accuracy_score(labels, predictions)}
+
+args = TrainingArguments(
+    output_dir="./bert-finetuned",
+    per_device_train_batch_size=8,  # ✏️ 빈칸 4: 배치 크기
+    num_train_epochs=5,             # ✏️ 빈칸 5: 에폭 수
+    report_to="none",
+    logging_steps=1,
+)
+
+trainer = Trainer(
+    model=model,
+    args=args,
+    train_dataset=dataset["train"],
+    eval_dataset=dataset["test"],
+    compute_metrics=compute_metrics,
+)
+
+print("✅ Trainer 구성 완료")
+
+trainer.train()
+
+import torch
+
+device = "cuda" if torch.cuda.is_available() else "cpu"
+model.to(device)
+
+# ✏️ 빈칸 6: 모델을 평가(추론) 모드로 전환
+# 힌트: 학습 모드(train)와 반대 모드의 이름은?
+# → 평가 모드에서는 Dropout 같은 랜덤 요소가 꺼져 예측이 일관됩니다
+model.eval()
+
+text = "I would put this at the top of my list of films in the category of unwatchable trash!"
+inputs = tokenizer(text, return_tensors="pt").to(device)
+
+# torch.no_grad(): 추론 시 gradient 계산을 끄면 메모리가 절약됩니다
+with torch.no_grad():
+    output = model(**inputs)
+    label = output.logits.argmax(-1).item()
+
+# ✏️ 빈칸 : 긍정 레이블의 번호 (0=부정, 1=긍정)
+print(f"예측 결과: {'긍정 ✅' if label == 1 else '부정 ❌'}")
+print(f"리뷰: {text[:60]}...")
+
+# 여러 문장으로 직접 테스트해보기
+test_texts = [
+    "This movie was absolutely wonderful! A masterpiece.",
+    "What a waste of time. Terrible acting and a boring plot.",
+    "It was okay, nothing special but not bad either.",
+]
+
+print("=" * 60)
+for text in test_texts:
+    inputs = tokenizer(text, return_tensors="pt").to(device)
+    with torch.no_grad():
+        output = model(**inputs)
+        label = output.logits.argmax(-1).item()
+    result = "긍정 ✅" if label == 1 else "부정 ❌"
+    print(f"{result} | {text[:55]}...")
+print("=" * 60)

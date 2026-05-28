@@ -1,0 +1,128 @@
+import torch
+print(f"GPU 사용 가능: {torch.cuda.is_available()}")
+if torch.cuda.is_available():
+    print(f"GPU: {torch.cuda.get_device_name(0)}")
+    print(f"메모리: {torch.cuda.get_device_properties(0).total_memory / 1e9:.1f} GB")
+
+# 1. 기존에 설치된 충돌 패키지 완전 삭제
+!pip uninstall -y vllm torch torchvision torchaudio
+
+# 2. CUDA 12.4 버전에 맞는 PyTorch 강제 설치
+!pip install torch torchvision torchaudio --index-url https://download.pytorch.org/whl/cu124
+
+# 3. vLLM 및 기타 실습 필수 라이브러리 재설치
+!pip install -q vllm pyngrok openai peft accelerate bitsandbytes
+
+# 4. torchao 삭제
+!pip uninstall -y torchao
+
+from peft import PeftModel
+from transformers import AutoModelForCausalLM, AutoTokenizer
+import torch, os
+
+HF_ADAPTER_ID = "zzmnxn/yoda-lora-qwen"  # 어댑터 repo
+BASE_MODEL_ID  = "unsloth/Qwen2.5-1.5B-Instruct"  # 베이스 모델
+MERGED_PATH    = "./merged-model"
+
+# 1. 베이스 모델 로드
+print("베이스 모델 로딩 중...")
+base_model = AutoModelForCausalLM.from_pretrained(
+    BASE_MODEL_ID,
+    torch_dtype=torch.float16,
+    device_map="auto",
+)
+tokenizer = AutoTokenizer.from_pretrained(BASE_MODEL_ID)
+
+# 2. LoRA 어댑터 로드 후 병합
+print("LoRA 어댑터 병합 중...")
+model = PeftModel.from_pretrained(base_model, HF_ADAPTER_ID)
+merged_model = model.merge_and_unload()
+
+# 3. 병합된 모델 저장
+print("저장 중...")
+merged_model.save_pretrained(MERGED_PATH)
+tokenizer.save_pretrained(MERGED_PATH)
+
+print(f"✅ 병합 완료: {MERGED_PATH}")
+for f in sorted(os.listdir(MERGED_PATH)):
+    size = os.path.getsize(f"{MERGED_PATH}/{f}")
+    print(f"  {f}: {size/1024/1024:.1f} MB")
+
+
+
+import torch, gc
+
+gc.collect()
+torch.cuda.empty_cache()
+print(f"남은 메모리: {torch.cuda.mem_get_info()[0] / 1e9:.1f} GB")
+
+from vllm import LLM, SamplingParams
+
+# ✏️ 빈칸 3: 병합된 모델 경로를 넣어 LLM을 초기화하세요
+# 힌트: LLM(model="모델경로")
+llm = LLM(
+    model=MERGED_PATH,
+    dtype="float16",
+    gpu_memory_utilization=0.75,
+    max_model_len=2048,
+)
+
+# ✏️ 빈칸 4: 추론 설정을 채워보세요
+# - temperature: 0이면 항상 동일한 결과 (재현성), 높을수록 창의적
+# - max_tokens: 최대 생성 토큰 수
+sampling_params = SamplingParams(
+    temperature=0,  # ✏️ 빈칸 4a: 0 ~ 1 사이 값 (힌트: 일관된 QA 결과를 원하면?)
+    max_tokens=60,   # ✏️ 빈칸 4b: QA 답변은 보통 짧으므로 적절한 값은?
+)
+
+print("✅ vLLM 초기화 완료")
+
+# Alpaca 프롬프트 템플릿 (실습 2와 동일)
+alpaca_prompt = """Below is an instruction that describes a task, paired with an input that provides further context. Write a response that appropriately completes the request.
+
+### Instruction:
+{}
+
+### Input:
+{}
+
+### Response:
+"""
+
+# 테스트 케이스
+test_cases = [
+    {"sentence": "The Force is strong with you.",
+     "yoda": "Strong with you, the Force is."},
+    {"sentence": "You must learn patience.",
+     "yoda": "Patience, you must learn."},
+    {"sentence": "Knowledge is the path to wisdom.",
+     "yoda": "The path to wisdom, knowledge is."},
+    {"sentence": "Fear leads to anger.",
+     "yoda": "To anger, fear leads."},
+    {"sentence": "Do or do not, there is no try.",
+     "yoda": "Do or do not, there is no try."},
+]
+
+# 프롬프트 리스트 생성
+prompts = [
+    alpaca_prompt.format(
+        "Translate the following English sentence into Yoda's speaking style.",
+        tc["sentence"],
+        ""
+    )
+    for tc in test_cases
+]
+
+print(f"✅ 프롬프트 {len(prompts)}개 생성 완료")
+
+# 배치 추론 실행
+outputs = llm.generate(prompts, sampling_params)
+
+print("=" * 60)
+print("vLLM Python API 추론 결과")
+print("=" * 60)
+for i, output in enumerate(outputs):
+    answer = output.outputs[0].text.strip()
+    print(f"질문: {test_cases[i]['sentence']}")
+    print(f"답변: {answer}")
+    print("-" * 60)
