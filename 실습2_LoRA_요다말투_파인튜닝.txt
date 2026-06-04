@@ -64,7 +64,7 @@ alpaca_prompt = """Below is an instruction that describes a task, paired with an
 EOS_TOKEN = tokenizer.eos_token  #  tokenizer에서 EOS 토큰을 가져오세요
 
 
-print(f"EOS 토큰: {repr(EOS_TOKEN)}")
+print(f"EOS 토큰: {repr(EOS_TOKEN)}") #이걸 붙여야 모델이 이곳이 끝인줄 안다
 print("\n템플릿 예시:")
 print(alpaca_prompt.format("Translate to Yoda-speak.", "The sky is blue.", "Blue, the sky is.") + EOS_TOKEN)
 

@@ -1,0 +1,253 @@
+# ✅ STEP 1: 필수 라이브러리 설치
+!pip install bitsandbytes==0.48.0
+!pip install -q "unsloth[colab-new] @ git+https://github.com/unslothai/unsloth.git"
+!pip install -q --no-deps trl peft accelerate datasets
+
+# unsloth fused loss의 torch.compile 충돌 방지 (TorchRuntimeError 예방)
+import os
+os.environ["UNSLOTH_COMPILE_LOSS"] = "0"
+
+print("✅ 설치 완료")
+
+
+# ✅ STEP 2: 데이터셋 로딩
+from datasets import load_dataset
+
+raw_dataset = load_dataset("d2uxd2ux/kyungsang_ko_class")
+
+print(f"train 샘플 수    : {len(raw_dataset['train'])}")
+print(f"validation 샘플 수: {len(raw_dataset['validation'])}")
+print(f"컬럼: {raw_dataset['train'].column_names}")
+print()
+print("=" * 60)
+print("데이터 샘플 (상위 3개)")
+print("=" * 60)
+for i, ex in enumerate(raw_dataset['train'].select(range(3))):
+    print(f"\n[{i+1}]")
+    print(f"  질문(표준어): {ex['question']}")
+    print(f"  답변(사투리): {ex['answer']}")
+
+
+# ✅ STEP 3: 모델 및 토크나이저 로딩
+from unsloth import FastLanguageModel, is_bfloat16_supported
+import torch
+
+model_name = "unsloth/Qwen2.5-1.5B-Instruct"  # ✏️ 모델 변경 시 수정
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name = model_name,
+    max_seq_length = 512,
+    load_in_4bit = True,
+)
+
+print(f"✅ 모델 로딩 완료: {model_name}")
+print(f"전체 파라미터 수: {sum(p.numel() for p in model.parameters()):,}")
+
+
+# ✅ STEP 4: LoRA 어댑터 구성
+model = FastLanguageModel.get_peft_model(
+    model,
+    r = 16,
+    lora_alpha = 16,
+    lora_dropout = 0,
+    target_modules = [
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj"
+    ],
+    bias = "none",
+    use_gradient_checkpointing = "unsloth",
+    random_state = 42,
+)
+
+# fused loss의 torch.compile 충돌 방지 (TorchRuntimeError 예방)
+try:
+    from unsloth_zoo.fused_losses import cross_entropy_loss
+    cross_entropy_loss.UNSLOTH_COMPILE_LOSS = False
+    print("✅ fused loss compile 비활성화 완료 (import 방식)")
+except Exception:
+    print("✅ 환경변수 방식으로 이미 설정됨 (STEP 1에서 처리)")
+
+trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+total = sum(p.numel() for p in model.parameters())
+print(f"학습 파라미터: {trainable:,} / {total:,} ({100*trainable/total:.2f}%)")
+
+
+# ✅ STEP 5: 프롬프트 템플릿 정의
+alpaca_prompt = """아래는 작업을 설명하는 지시문과 추가 맥락을 제공하는 입력이 짝을 이룹니다. 요청을 적절히 완료하는 응답을 작성하세요.
+
+### Instruction:
+{}
+
+### Input:
+{}
+
+### Response:
+{}"""
+
+EOS_TOKEN = tokenizer.eos_token
+INSTRUCTION = "다음 질문에 경상도 사투리로 답해주세요."  # ✏️ 지시문 수정 가능
+
+print(f"EOS 토큰: {repr(EOS_TOKEN)}")
+print("\n템플릿 예시:")
+sample = raw_dataset['train'][0]
+print(alpaca_prompt.format(INSTRUCTION, sample['question'], sample['answer']) + EOS_TOKEN)
+
+
+
+
+# ✅ STEP 6: 데이터 포맷 변환
+def format_instruction(example):
+    return {
+        "text": alpaca_prompt.format(
+            INSTRUCTION,
+            example["question"],  # 표준어 질문
+            example["answer"]     # 경상도 사투리 답변 (정답)
+        ) + EOS_TOKEN
+    }
+
+train_data = raw_dataset["train"].map(format_instruction, batched=False)
+val_data   = raw_dataset["validation"].map(format_instruction, batched=False)
+
+print(f"train: {len(train_data)}개 / validation: {len(val_data)}개")
+print(f"\n{'='*60}")
+print("변환된 샘플:")
+print('='*60)
+print(train_data[0]["text"])
+
+
+# ✅ STEP 7: 추론 함수 정의
+def generate_response(model, tokenizer, question, max_new_tokens=150):
+    prompt = alpaca_prompt.format(INSTRUCTION, question, "")  # Response 비워둠
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens = max_new_tokens,
+            do_sample = False,
+            pad_token_id = tokenizer.eos_token_id,
+        )
+    generated = outputs[0][inputs["input_ids"].shape[1]:]
+    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+
+# 테스트 케이스: 데이터셋 실제 샘플에서 가져옴
+test_cases = [
+    {"question": ex["question"], "answer": ex["answer"]}
+    for ex in raw_dataset["validation"].select(range(5))
+]
+
+FastLanguageModel.for_inference(model)
+
+print("="*65)
+print("[BEFORE] 파인튜닝 전 베이스 모델 답변")
+print("="*65)
+
+# 경상도 사투리 특징 마커 (데이터셋 실제 표현 기반)
+dialect_markers = ["아이가", "안카나", "카", "예", "아입니꺼", "그라", "머라", "와", "하이고"]
+
+for tc in test_cases:
+    result = generate_response(model, tokenizer, tc["question"])
+    is_dialect = any(m in result for m in dialect_markers)
+    mark = "✅ 사투리 감지" if is_dialect else "❌ 표준어/무응답"
+    print(f"\n질문  : {tc['question']}")
+    print(f"기대값: {tc['answer']}")
+    print(f"출력  : {result[:120]}")
+    print(f"판정  : {mark}")
+
+
+from transformers import TrainingArguments
+from trl import SFTTrainer
+
+# 1. pickle 에러 방지를 위해 중간 체크포인트 저장을 안 하는 안전한 학습 인자 설정
+training_args = TrainingArguments(
+    per_device_train_batch_size = 2,
+    gradient_accumulation_steps = 4,
+    warmup_steps = 5,
+    max_steps = 60,                # 실습 속도를 위해 60 스텝 지정
+    learning_rate = 2e-4,
+    fp16 = not is_bfloat16_supported(),
+    bf16 = is_bfloat16_supported(),
+    logging_steps = 15,
+    output_dir = "gyeongsang-lora-output",
+    weight_decay = 0.01,
+    lr_scheduler_type = "linear",
+    seed = 3407,
+    save_strategy = "no",          # 중간 체크포인트 저장 기능을 꺼서 pickle 오류 원천 차단
+    report_to = "none"
+)
+
+# 2. NameError 방지를 위해 max_seq_length에 변수 대신 숫자 '2048'을 직접 입력
+trainer = SFTTrainer(
+    model = model,
+    tokenizer = tokenizer,
+    train_dataset = train_data,
+    dataset_text_field = "text",
+    max_seq_length = 2048,        # 💡 변수 미선언 에러를 막기 위해 하드코딩(2048)으로 바꿨습니다.
+    dataset_num_proc = 2,
+    packing = False,
+    args = training_args,
+)
+
+print("🚀 파인튜닝 시작...")
+trainer_stats = trainer.train()
+print(f"\n✅ 학습 완료!")
+print(f"  총 학습 시간: {trainer_stats.metrics['train_runtime']:.1f}초")
+
+# ✅ STEP 9: 파인튜닝 후 결과 확인
+FastLanguageModel.for_inference(model)
+
+print("="*65)
+print("[AFTER] 파인튜닝 후 모델 답변")
+print("="*65)
+
+for tc in test_cases:
+    result = generate_response(model, tokenizer, tc["question"])
+    is_dialect = any(m in result for m in dialect_markers)
+    mark = "✅ 사투리 학습됨" if is_dialect else "❌ 아직 표준어"
+    print(f"\n질문  : {tc['question']}")
+    print(f"기대값: {tc['answer']}")
+    print(f"출력  : {result[:150]}")
+    print(f"판정  : {mark}")
+
+
+# ✅ STEP 10: 직접 입력 테스트
+my_question = "오늘 저녁에 뭐 먹을 거야?"   # ✏️ 원하는 질문 입력
+
+result = generate_response(model, tokenizer, my_question)
+print(f"질문  : {my_question}")
+print(f"사투리: {result}")
+
+print("\n" + "="*50)
+custom_tests = [
+    "가장 좋아하는 음식이 뭐야?",
+    "요즘 날씨가 너무 덥지 않아?",
+    "어디서 태어났어?",
+]
+for q in custom_tests:
+    out = generate_response(model, tokenizer, q)
+    print(f"\n  질문  : {q}")
+    print(f"  사투리: {out}")
+
+
+# ✅ STEP 11: LoRA 어댑터 저장
+import os
+
+SAVE_PATH = "./gyeongsang-lora"   # ✏️ 저장 경로
+
+model.save_pretrained(SAVE_PATH)
+tokenizer.save_pretrained(SAVE_PATH)
+
+print(f"✅ 저장 완료: {SAVE_PATH}")
+print("\n저장된 파일 목록:")
+for f in sorted(os.listdir(SAVE_PATH)):
+    size = os.path.getsize(f"{SAVE_PATH}/{f}")
+    print(f"  {f:45s}: {size/1024:.1f} KB")
+
+# ---- (선택) HuggingFace Hub 업로드 ----
+# from huggingface_hub import login
+# login(token="hf_자기토큰")   # ✏️ HF 토큰
+# model.push_to_hub("YOUR_HF_ID/gyeongsang-lora-qwen")
+# tokenizer.push_to_hub("YOUR_HF_ID/gyeongsang-lora-qwen")
+
+
+
