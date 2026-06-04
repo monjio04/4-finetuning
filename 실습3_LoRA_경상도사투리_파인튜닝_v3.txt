@@ -1,0 +1,367 @@
+# ✅ STEP 1: 필수 라이브러리 설치
+# ➤ Unsloth는 일반 transformers 대비 2배 빠른 속도와 60% 메모리 절약을 제공합니다.
+!pip install bitsandbytes==0.48.0
+!pip install -q "unsloth[colab-new] @ git+https://github.com/unslothai/unsloth.git"
+!pip install -q --no-deps trl peft accelerate datasets
+print("✅ 설치 완료")
+
+
+from google.colab import drive
+drive.mount('/content/drive')
+DATA_DIR = '/content/drive/MyDrive/git/finetuning/4-finetuning/saturi_dataset'  # ✏️ 실제 Drive 경로
+
+# ✅ STEP 2: 데이터 파싱 함수 정의
+# ➤ st_set (낭독형)과 say_set (대화형) 두 형식을 모두 처리합니다.
+import json
+import os
+import glob
+
+def extract_sentence_pair(json_path):
+    """
+    경상도 방언 JSON 파일 1개에서 (표준어 문장, 사투리 문장) 쌍을 추출합니다.
+
+    낭독형(st_set): script.value가 사투리 원문이므로 바로 사용.
+    대화형(say_set): segments에서 dialect 단어를 이어 붙여 사투리 문장 구성.
+    두 형식 모두 segments.standard/dialect로 표준어 문장을 재구성합니다.
+
+    Returns:
+        dict: {"standard": str, "dialect": str} 또는 None (파싱 실패 시)
+    """
+    with open(json_path, 'r', encoding='utf-8') as f:
+        data = json.load(f)
+
+    segments = data.get('transcription', {}).get('segments', [])
+    # voice_speech 타입의 segment만 사용 (웃음, 잡음 등 제외)
+    speech_segs = [s for s in segments if s.get('voiceType') == 'voice_speech' and s.get('dialect')]
+
+    if not speech_segs:
+        return None
+
+    # 표준어 문장 구성: standard가 있으면 standard, 없으면 dialect (방언과 동일한 단어)
+    standard_words = [
+        s['standard'] if s.get('standard') else s['dialect']
+        for s in speech_segs
+    ]
+    standard_sent = ' '.join(standard_words).strip()
+
+    # 사투리 문장 구성
+    file_name = data.get('fileName', '')
+    if file_name.startswith('st_set'):   # 낭독형: script.value가 사투리 원문
+        dialect_sent = data.get('script', {}).get('value', '').strip()
+    else:                                 # 대화형: segments dialect 이어붙이기
+        dialect_words = [s['dialect'] for s in speech_segs]
+        dialect_sent = ' '.join(dialect_words).strip()
+
+    # 너무 짧거나 표준어와 동일하면 스킵 (사투리 특성이 없는 데이터)
+    if len(standard_sent) < 5 or standard_sent == dialect_sent:
+        return None
+
+    return {"standard": standard_sent, "dialect": dialect_sent}
+
+
+def load_dialect_dataset(data_dir):
+    """
+    디렉토리 내 모든 JSON 파일을 읽어 데이터셋 리스트를 반환합니다.
+    """
+    pairs = []
+    json_files = glob.glob(os.path.join(data_dir, '*.json'))
+    print(f"📂 발견된 JSON 파일 수: {len(json_files)}")
+
+    for path in json_files:
+        pair = extract_sentence_pair(path)
+        if pair:
+            pairs.append(pair)
+
+    print(f"✅ 유효한 (표준어, 사투리) 쌍 수: {len(pairs)}")
+    return pairs
+
+
+# --- 테스트: 업로드된 파일 두 개로 확인 ---
+test_files = [
+    'st_set3_collectorgs161_speakergs1066_104_9.json',
+    'say_set3_collectorgs119_speakergs1575_3_0_40.json',
+]
+
+print("=" * 60)
+print("샘플 파일 파싱 결과")
+print("=" * 60)
+for fname in test_files:
+    # ✏️ 실제 파일 경로로 수정하세요 (Colab에 업로드 후 경로 확인)
+    path = f'/content/drive/MyDrive/git/finetuning/4-finetuning/saturi_dataset/{fname}'
+    if os.path.exists(path):
+        pair = extract_sentence_pair(path)
+        if pair:
+            print(f"\n📄 {fname}")
+            print(f"  표준어: {pair['standard'][:80]}")
+            print(f"  사투리: {pair['dialect'][:80]}")
+    else:
+        print(f"⚠️  파일 없음: {path} (경로를 확인하세요)")
+
+
+# ✅ STEP 3: 전체 데이터셋 로딩
+# ➤ JSON 파일들이 있는 폴더를 지정하세요.
+#    Colab에서 Google Drive를 마운트하거나 파일을 직접 업로드한 후 경로를 수정합니다.
+
+# ---- 방법 A: 파일을 직접 업로드한 경우 ----
+# DATA_DIR = '/content/'   # ✏️ JSON 파일들이 있는 디렉토리 경로
+
+# ---- 방법 B: Google Drive에 있는 경우 ----
+
+
+dialect_pairs = load_dialect_dataset(DATA_DIR)
+
+# 샘플 출력
+print(f"\n{'='*60}")
+print("데이터 샘플 (상위 3개)")
+print('='*60)
+for i, pair in enumerate(dialect_pairs[:3]):
+    print(f"\n[{i+1}]")
+    print(f"  표준어: {pair['standard']}")
+    print(f"  사투리: {pair['dialect']}")
+
+
+# ✅ STEP 4: 모델 및 토크나이저 로딩
+from unsloth import FastLanguageModel, is_bfloat16_supported
+import torch
+
+model_name = "unsloth/Qwen2.5-1.5B-Instruct"  # ✏️ 모델 변경 시 여기를 수정하세요
+
+model, tokenizer = FastLanguageModel.from_pretrained(
+    model_name = model_name,
+    max_seq_length = 1024,   # 실제 시퀀스가 512를 넘는 경우 대비
+    load_in_4bit = True,     # Colab 무료 T4에서 메모리 절약
+)
+
+print(f"✅ 모델 로딩 완료: {model_name}")
+print(f"전체 파라미터 수: {sum(p.numel() for p in model.parameters()):,}")
+
+
+import os
+os.environ["UNSLOTH_COMPILE_LOSS"] = "0"
+# ✅ STEP 5: LoRA 어댑터 구성
+model = FastLanguageModel.get_peft_model(
+    model,
+    r = 16,
+    lora_alpha = 16,
+    lora_dropout = 0,
+    target_modules = [
+        "q_proj", "k_proj", "v_proj", "o_proj",
+        "gate_proj", "up_proj", "down_proj"
+    ],
+    bias = "none",
+    use_gradient_checkpointing = "unsloth",
+    random_state = 42,
+)
+
+# unsloth fused loss의 torch.compile 충돌 방지
+from unsloth_zoo.fused_losses import cross_entropy_loss
+cross_entropy_loss.UNSLOTH_COMPILE_LOSS = False   # ← 핵심
+
+trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+total = sum(p.numel() for p in model.parameters())
+print(f"학습 파라미터: {trainable:,} / {total:,} ({100*trainable/total:.2f}%)")
+
+# ✅ STEP 6: 프롬프트 템플릿 정의
+alpaca_prompt = """아래는 작업을 설명하는 지시문과 추가 맥락을 제공하는 입력이 짝을 이룹니다. 요청을 적절히 완료하는 응답을 작성하세요.
+
+### Instruction:
+{}
+
+### Input:
+{}
+
+### Response:
+{}"""
+
+EOS_TOKEN = tokenizer.eos_token  # 문장 끝 신호
+
+INSTRUCTION = "다음 표준어 문장을 경상도 사투리로 바꿔주세요."  # ✏️ 원하면 지시문 수정 가능
+
+print(f"EOS 토큰: {repr(EOS_TOKEN)}")
+print("\n템플릿 예시:")
+print(alpaca_prompt.format(
+    INSTRUCTION,
+    "며느리가 자식들 잘 챙기고 착해서 자랑스럽습니다.",
+    "메누리가 자슥들 잘 챙기고 착해가 자랑스럽습니더."
+) + EOS_TOKEN)
+
+
+# ✅ STEP 7: 데이터 포맷 변환 함수
+from datasets import Dataset
+
+def format_instruction(example):
+    """
+    (표준어, 사투리) 쌍을 Alpaca 형식의 텍스트로 변환합니다.
+    """
+    return {
+        "text": alpaca_prompt.format(
+            INSTRUCTION,           # instruction: 무엇을 하라고 지시
+            example["standard"],   # input: 표준어 문장
+            example["dialect"]     # response: 경상도 사투리 문장 (정답)
+        ) + EOS_TOKEN
+    }
+
+# ✅ 변환 적용
+hf_dataset = Dataset.from_list(dialect_pairs)
+train_data = hf_dataset.map(format_instruction, batched=False)
+
+print(f"학습 데이터 수: {len(train_data)}개")
+print(f"\n{'='*60}")
+print("변환된 샘플:")
+print('='*60)
+print(train_data[0]["text"])
+
+
+# ✅ STEP 8: 추론 함수 정의 (파인튜닝 전후 비교용)
+def generate_response(model, tokenizer, standard_text, max_new_tokens=128):
+    """
+    표준어 문장을 입력받아 경상도 사투리로 변환된 결과를 반환합니다.
+    Response 칸을 비워 모델이 채우도록 합니다.
+    """
+    prompt = alpaca_prompt.format(
+        INSTRUCTION,
+        standard_text,
+        ""   # Response 칸 비움 → 모델이 채움
+    )
+    inputs = tokenizer(prompt, return_tensors="pt").to(model.device)
+
+    with torch.no_grad():
+        outputs = model.generate(
+            **inputs,
+            max_new_tokens = max_new_tokens,
+            do_sample = False,
+            pad_token_id = tokenizer.eos_token_id,
+        )
+
+    generated = outputs[0][inputs["input_ids"].shape[1]:]
+    return tokenizer.decode(generated, skip_special_tokens=True).strip()
+
+
+# 실제 데이터셋에서 5개 샘플을 테스트 케이스로 사용
+import random
+random.seed(42)
+test_cases = random.sample(dialect_pairs, 5)
+
+print("="*65)
+print("[BEFORE] 파인튜닝 전 베이스 모델 답변")
+print("="*65)
+
+FastLanguageModel.for_inference(model)
+
+for tc in test_cases:
+    result = generate_response(model, tokenizer, tc["standard"])
+    dialect_markers = ["예", "카만", "그래가", "묵", "됩니꺼", "어데", "자슥", "메누리"]
+    is_dialect = any(m in result for m in dialect_markers)
+    mark = "✅ 사투리 감지" if is_dialect else "❌ 표준어/무응답"
+    print(f"표준어: {tc['standard']}")
+    print(f"정답  : {tc['dialect']}")
+    print(f"출력  : {result[:100]}")
+    print(f"판정  : {mark}")
+
+from trl import SFTTrainer
+from transformers import TrainingArguments
+import torch
+
+# torch.compile 이 Unsloth fused loss 와 충돌하는 문제 해결
+# suppress_errors 는 shape mismatch 에는 효과 없음 — dynamo 자체를 비활성화
+torch._dynamo.config.disable = True
+
+trainer = SFTTrainer(
+    model = model,
+    tokenizer = tokenizer,
+    train_dataset = train_data,
+    dataset_text_field = "text",
+    max_seq_length = 1024,
+    dataset_num_proc = 2,
+    packing = False,
+    args = TrainingArguments(
+        per_device_train_batch_size = 4,
+        gradient_accumulation_steps = 4,
+        warmup_steps = 5,
+        num_train_epochs = 3,
+        learning_rate = 2e-4,
+        fp16 = not is_bfloat16_supported(),
+        bf16 = is_bfloat16_supported(),
+        logging_steps = 1,
+        optim = "adamw_8bit",
+        weight_decay = 0.01,
+        lr_scheduler_type = "linear",
+        seed = 42,
+        output_dir = "./gyeongsang-lora-output",
+        save_strategy = "no",
+        report_to = "none",
+    ),
+)
+
+print("파인튜닝 시작...")
+trainer_stats = trainer.train()
+print(f"학습 완료!")
+print(f"  총 학습 시간: {trainer_stats.metrics["train_runtime"]:.1f}초")
+print(f"  최종 loss   : {trainer_stats.metrics["train_loss"]:.4f}")
+
+# ✅ STEP 10: 파인튜닝 후 결과 확인 & 전후 비교
+FastLanguageModel.for_inference(model)
+
+print("="*65)
+print("[AFTER] 파인튜닝 후 모델 답변")
+print("="*65)
+
+dialect_markers = ["예", "카만", "그래가", "자슥", "메누리", "어데", "묵", "잡쌌"]
+
+for tc in test_cases:
+    result = generate_response(model, tokenizer, tc["standard"])
+    is_dialect = any(m in result for m in dialect_markers)
+    mark = "✅ 사투리 학습됨" if is_dialect else "❌ 아직 표준어"
+    print(f"\n표준어: {tc['standard']}")
+    print(f"기대값: {tc['dialect']}")
+    print(f"출력  : {result[:120]}")
+    print(f"판정  : {mark}")
+
+
+# ✅ STEP 11: 직접 입력 테스트
+# ✏️ 경상도 사투리로 바꿔보고 싶은 표준어 문장을 입력해보세요!
+my_sentence = "오늘 저녁에 같이 밥 먹으러 갈래요?"   # ✏️ 여기에 원하는 문장 입력
+
+result = generate_response(model, tokenizer, my_sentence)
+print(f"표준어  : {my_sentence}")
+print(f"사투리화: {result}")
+
+print("\n" + "="*50)
+print("추가 테스트")
+print("="*50)
+custom_tests = [
+    "이게 맞는 방법인지 잘 모르겠어요.",
+    "오늘 많이 피곤하네요. 일찍 집에 가고 싶어요.",
+    "그 사람이 왜 그랬는지 이해가 안 돼요.",
+]
+for sent in custom_tests:
+    out = generate_response(model, tokenizer, sent)
+    print(f"\n  표준어: {sent}")
+    print(f"  사투리: {out}")
+
+
+# ✅ STEP 12: LoRA 어댑터 저장
+import os
+
+SAVE_PATH = "./gyeongsang-lora"   # ✏️ 저장 경로 지정
+
+model.save_pretrained(SAVE_PATH)
+tokenizer.save_pretrained(SAVE_PATH)
+
+print(f"✅ 저장 완료: {SAVE_PATH}")
+print("\n저장된 파일 목록:")
+for f in sorted(os.listdir(SAVE_PATH)):
+    size = os.path.getsize(f"{SAVE_PATH}/{f}")
+    print(f"  {f:45s}: {size/1024:.1f} KB")
+print()
+print("💡 adapter_model.safetensors가 실제 학습된 LoRA 가중치입니다.")
+
+# ---- (선택) HuggingFace Hub에 업로드 ----
+# from huggingface_hub import login
+# login(token="hf_자기토큰")  # ✏️ HF 토큰 입력
+# model.push_to_hub("YOUR_HF_ID/gyeongsang-lora-qwen")
+# tokenizer.push_to_hub("YOUR_HF_ID/gyeongsang-lora-qwen")
+# print("허브 업로드 완료!")
+
+
+
